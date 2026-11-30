@@ -82,6 +82,31 @@ def run_python(code: str, **env_overrides: str) -> subprocess.CompletedProcess:
     )
 
 
+MIGRATE = """
+import django
+django.setup()
+from django.core.management import call_command
+call_command("migrate", verbosity=0, interactive=False)
+"""
+
+
+def run_on_throwaway_db(code: str, **env_overrides: str) -> subprocess.CompletedProcess:
+    """
+    run_python for code that sends requests, so it touches the database.
+
+    The process gets its own freshly migrated SQLite file, deleted afterwards.
+    Without SQLITE_PATH (clean_env removes it) Django would use
+    backend/db.sqlite3: the developer's own data, or, on a fresh clone, an
+    empty file with no tables.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {"SQLITE_PATH": str(Path(tmp) / "test.sqlite3"), **env_overrides}
+        migrated = run_python(MIGRATE, **env)
+        if migrated.returncode != 0:
+            raise AssertionError(f"Migrate failed:\n{migrated.stderr}")
+        return run_python(code, **env)
+
+
 def load_settings(**env_overrides: str) -> dict:
     result = run_python(PRINT_SETTINGS, **env_overrides)
     if result.returncode != 0:
@@ -266,9 +291,10 @@ HOSTED = {
 DRIVE_REQUESTS = """
 import json, django
 django.setup()
+from django.conf import settings
 from django.test import Client
 c = Client()
-out = {}
+out = {"db_name": str(settings.DATABASES["default"]["NAME"])}
 for name, path, extra in [
     ("health_http", "/health/", {}),
     ("api_http", "/api/auth/me/", {}),
@@ -300,7 +326,7 @@ class HttpsProxyTests(SimpleTestCase):
         self.assertEqual(load_settings(**HOSTED, DJANGO_HSTS_SECONDS="3600")["HSTS"], 3600)
 
     def test_requests_http_redirects_https_passes_health_exempt(self):
-        result = run_python(DRIVE_REQUESTS, **HOSTED)
+        result = run_on_throwaway_db(DRIVE_REQUESTS, **HOSTED)
         self.assertEqual(result.returncode, 0, result.stderr)
         out = json.loads(result.stdout)
         # Plain HTTP to the API: sent to the same URL over HTTPS.
@@ -310,6 +336,9 @@ class HttpsProxyTests(SimpleTestCase):
         self.assertEqual(out["api_https"][2], "max-age=31536000")
         # The health check answers over plain HTTP, for the host's own probe.
         self.assertEqual(out["health_http"][0], 200)
+        # Regression: the health check's query used to reach backend/db.sqlite3
+        # (creating an empty one on a fresh clone).
+        self.assertFalse(Path(out["db_name"]).resolve().is_relative_to(BACKEND_DIR.resolve()), out["db_name"])
 
     def test_django_deploy_check_has_no_warnings(self):
         result = run_python(
@@ -355,9 +384,11 @@ class ProxyCountTests(SimpleTestCase):
 DRIVE_ADMIN_REQUESTS = """
 import json, django
 django.setup()
+from django.conf import settings
 from django.test import Client
 c = Client(HTTP_HOST="localhost")
 print(json.dumps({
+    "db_name": str(settings.DATABASES["default"]["NAME"]),
     "admin_login_get": c.get("/admin/login/").status_code,
     "admin_index": c.get("/admin/").status_code,
     "admin_model_page": c.get("/admin/accounts/user/").status_code,
@@ -369,7 +400,7 @@ print(json.dumps({
 
 
 def admin_requests(**env) -> dict:
-    result = run_python(DRIVE_ADMIN_REQUESTS, **env)
+    result = run_on_throwaway_db(DRIVE_ADMIN_REQUESTS, **env)
     if result.returncode != 0:
         raise AssertionError(f"Requests failed:\n{result.stderr}")
     return json.loads(result.stdout)
@@ -382,6 +413,18 @@ class AdminSiteSwitchTests(SimpleTestCase):
     The app never needs it, so it is on for local development only, unless
     DJANGO_ADMIN_ENABLED says otherwise.
     """
+
+    def test_requests_use_a_throwaway_database_not_the_developers(self):
+        # Regression: these requests used to run against backend/db.sqlite3,
+        # the developer's own data. On a fresh clone that file doesn't exist,
+        # so SQLite left an empty one behind and the admin login POST failed
+        # with "no such table: accounts_user".
+        for env in ({}, {"DJANGO_ADMIN_ENABLED": "true"}):
+            with self.subTest(env=env):
+                out = admin_requests(DJANGO_SECRET_KEY="k", **env)
+                used = Path(out["db_name"]).resolve()
+                self.assertNotEqual(used, (BACKEND_DIR / "db.sqlite3").resolve())
+                self.assertFalse(used.is_relative_to(BACKEND_DIR.resolve()), used)
 
     def test_off_by_default_when_debug_is_off(self):
         self.assertIs(load_settings(DJANGO_SECRET_KEY="k")["ADMIN_ENABLED"], False)
