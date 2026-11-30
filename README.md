@@ -1,8 +1,8 @@
 # Warehouse Management System — API
 
-Django REST Framework API for the warehouse management app. The main project documentation (overview, design, AI usage) lives in the UI repository: TODO link.
+Django REST Framework API for the warehouse management app. The main project documentation (overview, design, AI usage) lives in the UI repository: https://github.com/ajay2701/Warehouse-Mangement-FE
 
-> **Status:** in development. Sections marked **TODO** are filled in as features land.
+Hosted: UI https://exam.appsmaster.info, API base URL https://exam.appsmaster.info (endpoints under `/api/`, readiness at `/health/`).
 
 ## Supported runtime
 
@@ -52,7 +52,7 @@ Settings read real environment variables. For local convenience, `backend/.env` 
 python manage.py test          # with DJANGO_DEBUG=true in .env, or prefix the command with it
 ```
 
-The settings tests ignore your `.env` and set their own variables.
+The settings tests ignore your `.env` and set their own variables. The ones that send requests in a fresh process each get their own migrated temporary SQLite file, so they never touch `backend/db.sqlite3` and pass on a fresh clone.
 
 The real concurrency tests need Postgres row locks and are skipped on SQLite. To run the whole suite against a local Postgres server (Django creates and drops a temporary `test_…` database):
 
@@ -77,7 +77,24 @@ If the sample plan doesn't fit an existing `Main` (smaller grid, or cells added 
 
 ## Local vs hosted
 
-TODO — hosted DB provider, cold starts, and any differences from local SQLite.
+The hosted demo runs on one AWS EC2 server (Ubuntu, arm64):
+
+| | Local evaluation | Hosted |
+|---|---|---|
+| Web server | `runserver 127.0.0.1:<port>` | gunicorn (3 workers) on `127.0.0.1:8000`, run by systemd, behind nginx |
+| HTTPS | none (plain `http://127.0.0.1`) | nginx ends TLS (Let's Encrypt certificate, renewed automatically) and forwards to gunicorn. `DJANGO_BEHIND_HTTPS_PROXY=true`, `DJANGO_NUM_PROXIES=1` |
+| UI | Vite dev server (`npm start`), another origin, so CORS allows it | the built UI is served by the same nginx: one origin, so the API base URL is the site root. `CORS_ALLOWED_ORIGINS` is still set to that origin |
+| Database | SQLite at `SQLITE_PATH` | also SQLite, at `/var/lib/wms/db.sqlite3` on the server's persistent disk (survives restarts and redeploys; not an ephemeral filesystem) |
+| Debug, admin site | `DJANGO_DEBUG=true` (from `evaluation.json`), so `/admin/` is on | debug off, `/admin/` off (404). `manage.py check --deploy` reports no issues |
+| Login rate limit | `300/min` (`evaluation.json`, for the Playwright suite) | default `20/min` per client IP |
+| Demo passwords | the six `EVAL_*` values the evaluator supplies | different disposable values, kept only in a root-owned env file on the server (not in either repository) |
+| Cold starts | none | none: the server doesn't sleep |
+
+What this means in practice:
+
+- SQLite allows one writer at a time. That's fine for a demo, but the Postgres-only race tests (skipped on SQLite) are the ones that show the locking design; see "Tests".
+- There are no automated backups. If the server is lost, `migrate` and `seed_demo` rebuild the demo accounts and sample data, but not changes made since.
+- A redeploy pulls both repositories, runs `migrate`, rebuilds the UI and restarts gunicorn. It doesn't re-run `seed_demo`, so data on the hosted site is kept.
 
 ## API overview
 
